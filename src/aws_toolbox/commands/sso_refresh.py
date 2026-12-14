@@ -5,7 +5,8 @@ The main org (or main profile) logs in first and opens the browser. Other
 start URLs are logged in with --no-browser so the user can open the printed
 URL in an alternate browser profile/container. Targets matching an [sso]
 manual_login pattern (e.g. "*-ADM") never open the browser and go last.
-Profiles matching an [sso] skip pattern (or --skip) are left out entirely.
+Profiles matching an [sso] skip pattern (or --skip) are left out entirely;
+--only PATTERN logs in just the matching profiles and ignores skip.
 
 boto3 has no public SSO device-login helper, so this drives `aws sso login`,
 which also maintains the token cache the CLI and boto3 read.
@@ -40,6 +41,9 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--skip", action="append", metavar="PATTERN",
                         help="Leave out profiles or sso-sessions matching PATTERN (case-sensitive), "
                              "in addition to [sso] skip. Repeatable")
+    parser.add_argument("--only", action="append", metavar="PATTERN",
+                        help="Log in only profiles or sso-sessions matching PATTERN (case-sensitive); "
+                             "[sso] skip and --skip are ignored. Repeatable")
 
 
 def matches(profile: awsconfig.SsoProfile, patterns: list[str]) -> bool:
@@ -150,9 +154,18 @@ def run(args: argparse.Namespace, cfg: dict) -> int:
     if manual is None or skip is None:
         return 2
     manual = args.manual_login or manual
-    skip = skip + (args.skip or [])
-    skipped = [p for p in profiles if matches(p, skip)]
-    profiles = [p for p in profiles if not matches(p, skip)]
+    if args.only:
+        if skip or args.skip:
+            log.info("--only given; ignoring skip patterns")
+        skipped = []
+        profiles = [p for p in profiles if matches(p, args.only)]
+        if not profiles:
+            log.error("No SSO profiles with sso_account_id match --only %s", " ".join(args.only))
+            return 1
+    else:
+        skip = skip + (args.skip or [])
+        skipped = [p for p in profiles if matches(p, skip)]
+        profiles = [p for p in profiles if not matches(p, skip)]
     main_org = args.main_org or cfg["sso"]["main_org"]
     if args.main_profile or not main_org:
         main_profile = args.main_profile or cfg["sso"]["main_profile"]
