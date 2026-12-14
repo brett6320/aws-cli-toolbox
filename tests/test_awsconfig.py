@@ -118,7 +118,7 @@ def test_sso_refresh_skips_when_refresh_token_still_works(isolated_aws, monkeypa
     monkeypatch.setattr(sso_refresh.shutil, "which", lambda _: "/usr/bin/aws")
     monkeypatch.setattr(sso_refresh.subprocess, "run", lambda cmd: calls.append(cmd) or type("R", (), {"returncode": 0})())
     monkeypatch.setattr(sso_refresh, "credentials_work", lambda p: p.name == "dev")
-    args = argparse.Namespace(force=False, main_org=None, main_profile=None, list=False, manual_login=None)
+    args = argparse.Namespace(force=False, main_org=None, main_profile=None, list=False, manual_login=None, skip=None)
     assert sso_refresh.run(args, config.load()) == 0
     # dev's session still works; main-org opens the browser; other-org names no account
     assert calls == [
@@ -154,7 +154,7 @@ def test_sso_refresh_main_org_and_only_profiles_with_an_account(isolated_aws, mo
     monkeypatch.setattr(sso_refresh.shutil, "which", lambda _: "/usr/bin/aws")
     monkeypatch.setattr(sso_refresh.subprocess, "run", lambda cmd: calls.append(cmd) or type("R", (), {"returncode": 0})())
     monkeypatch.setattr(sso_refresh, "credentials_work", lambda p: False)
-    args = argparse.Namespace(force=False, main_org=None, main_profile=None, list=False, manual_login=None)
+    args = argparse.Namespace(force=False, main_org=None, main_profile=None, list=False, manual_login=None, skip=None)
     assert sso_refresh.run(args, cfg) == 0
     # globex has no profile with sso_account_id, so it isn't logged in at all.
     assert calls == [
@@ -184,7 +184,7 @@ def test_sso_refresh_manual_login_never_opens_browser_and_goes_last(isolated_aws
     monkeypatch.setattr(sso_refresh.shutil, "which", lambda _: "/usr/bin/aws")
     monkeypatch.setattr(sso_refresh.subprocess, "run", lambda cmd: calls.append(cmd) or type("R", (), {"returncode": 0})())
     monkeypatch.setattr(sso_refresh, "credentials_work", lambda p: False)
-    args = argparse.Namespace(force=False, main_org=None, main_profile=None, list=False, manual_login=None)
+    args = argparse.Namespace(force=False, main_org=None, main_profile=None, list=False, manual_login=None, skip=None)
     assert sso_refresh.run(args, cfg) == 0
     assert calls == [
         ["/usr/bin/aws", "sso", "login", "--profile", "Platform-RO"],
@@ -216,7 +216,7 @@ def test_sso_refresh_manual_login_session_pattern_and_bad_type(isolated_aws, mon
     monkeypatch.setattr(sso_refresh.shutil, "which", lambda _: "/usr/bin/aws")
     monkeypatch.setattr(sso_refresh.subprocess, "run", lambda cmd: calls.append(cmd) or type("R", (), {"returncode": 0})())
     monkeypatch.setattr(sso_refresh, "credentials_work", lambda p: False)
-    args = argparse.Namespace(force=False, main_org=None, main_profile=None, list=False, manual_login=None)
+    args = argparse.Namespace(force=False, main_org=None, main_profile=None, list=False, manual_login=None, skip=None)
     assert sso_refresh.run(args, cfg) == 0
     assert calls == [
         ["/usr/bin/aws", "sso", "login", "--profile", "ro"],
@@ -227,6 +227,83 @@ def test_sso_refresh_manual_login_session_pattern_and_bad_type(isolated_aws, mon
     assert "Shared-ADM match manual_login but share main-org's token" in caplog.text
     cfg["sso"]["manual_login"] = [1]
     assert sso_refresh.run(args, cfg) == 2
+
+
+def test_sso_refresh_skip_profiles_and_sessions(isolated_aws, monkeypatch, capsys, caplog):
+    import argparse
+    from aws_toolbox import config
+    from aws_toolbox.commands import sso_refresh
+    (isolated_aws / "config").write_text(
+        "[sso-session main-org]\nsso_start_url = https://acme.awsapps.com/start\nsso_region = us-east-1\n\n"
+        "[sso-session globex]\nsso_start_url = https://globex.awsapps.com/start\nsso_region = us-east-1\n\n"
+        "[sso-session initech]\nsso_start_url = https://initech.awsapps.com/start\nsso_region = us-east-1\n\n"
+        "[profile ro]\nsso_session = main-org\nsso_account_id = 1\nsso_role_name = ReadOnly\n\n"
+        "[profile globex-ro]\nsso_session = globex\nsso_account_id = 2\nsso_role_name = ReadOnly\n\n"
+        "[profile globex-adm]\nsso_session = globex\nsso_account_id = 2\nsso_role_name = Admin\n\n"
+        "[profile initech-ro]\nsso_start_url = https://initech.awsapps.com/start\nsso_region = us-east-1\n"
+        "sso_account_id = 3\nsso_role_name = ReadOnly\n")
+    cfg = config.load()
+    cfg["sso"]["main_profile"] = "ro"
+    cfg["sso"]["skip"] = "globex"  # session name: every profile on that token
+    calls = []
+    monkeypatch.setattr(sso_refresh.shutil, "which", lambda _: "/usr/bin/aws")
+    monkeypatch.setattr(sso_refresh.subprocess, "run", lambda cmd: calls.append(cmd) or type("R", (), {"returncode": 0})())
+    monkeypatch.setattr(sso_refresh, "credentials_work", lambda p: False)
+    args = argparse.Namespace(force=False, main_org=None, main_profile=None, list=False, manual_login=None, skip=None)
+    assert sso_refresh.run(args, cfg) == 0
+    assert [c[4] for c in calls] == ["ro", "initech-ro"]
+    # --skip adds to the setting; a profile pattern works too
+    calls.clear()
+    args.skip = ["initech-*"]
+    assert sso_refresh.run(args, cfg) == 0
+    assert [c[4] for c in calls] == ["ro"]
+    # skipping everything is not an error
+    calls.clear()
+    args.skip = ["ro", "initech-ro"]
+    assert sso_refresh.run(args, cfg) == 0
+    assert calls == []
+    assert "Every SSO profile with sso_account_id matches skip" in caplog.text
+    args.skip, args.list = None, True
+    assert sso_refresh.run(args, cfg) == 0
+    out = capsys.readouterr().out
+    assert "S globex-ro" in out and "S globex-adm" in out and "[skipped]" in out
+    cfg["sso"]["skip"] = [1]
+    assert sso_refresh.run(args, cfg) == 2
+    cfg["sso"]["skip"] = False
+    assert sso_refresh.run(args, cfg) == 2
+
+
+def test_sso_refresh_skip_main_and_shared_token(isolated_aws, monkeypatch, caplog):
+    import argparse
+    from aws_toolbox import config
+    from aws_toolbox.commands import sso_refresh
+    (isolated_aws / "config").write_text(
+        "[sso-session main-org]\nsso_start_url = https://acme.awsapps.com/start\nsso_region = us-east-1\n\n"
+        "[sso-session globex]\nsso_start_url = https://globex.awsapps.com/start\nsso_region = us-east-1\n\n"
+        "[profile ro]\nsso_session = main-org\nsso_account_id = 1\nsso_role_name = ReadOnly\n\n"
+        "[profile rw]\nsso_session = main-org\nsso_account_id = 1\nsso_role_name = Admin\n\n"
+        "[profile globex-ro]\nsso_session = globex\nsso_account_id = 2\nsso_role_name = ReadOnly\n")
+    cfg = config.load()
+    cfg["sso"]["main_profile"] = "ro"
+    calls = []
+    monkeypatch.setattr(sso_refresh.shutil, "which", lambda _: "/usr/bin/aws")
+    monkeypatch.setattr(sso_refresh.subprocess, "run", lambda cmd: calls.append(cmd) or type("R", (), {"returncode": 0})())
+    monkeypatch.setattr(sso_refresh, "credentials_work", lambda p: False)
+    # main profile skipped by name: its sibling logs in with the token and opens the browser
+    args = argparse.Namespace(force=False, main_org=None, main_profile=None, list=False, manual_login=None,
+                              skip=["ro"])
+    assert sso_refresh.run(args, cfg) == 0
+    assert calls == [
+        ["/usr/bin/aws", "sso", "login", "--profile", "rw"],
+        ["/usr/bin/aws", "sso", "login", "--profile", "globex-ro", "--no-browser"],
+    ]
+    assert "no login will open the browser" not in caplog.text
+    # main session skipped: nothing opens the browser, and a warning says so
+    calls.clear()
+    args.skip = ["main-org"]
+    assert sso_refresh.run(args, cfg) == 0
+    assert calls == [["/usr/bin/aws", "sso", "login", "--profile", "globex-ro", "--no-browser"]]
+    assert "no login will open the browser" in caplog.text
 
 
 def test_sso_refresh_main_profile_without_account_still_picks_browser_login(isolated_aws, monkeypatch):
@@ -243,7 +320,7 @@ def test_sso_refresh_main_profile_without_account_still_picks_browser_login(isol
     monkeypatch.setattr(sso_refresh.shutil, "which", lambda _: "/usr/bin/aws")
     monkeypatch.setattr(sso_refresh.subprocess, "run", lambda cmd: calls.append(cmd) or type("R", (), {"returncode": 0})())
     monkeypatch.setattr(sso_refresh, "credentials_work", lambda p: False)
-    args = argparse.Namespace(force=False, main_org=None, main_profile=None, list=False, manual_login=None)
+    args = argparse.Namespace(force=False, main_org=None, main_profile=None, list=False, manual_login=None, skip=None)
     assert sso_refresh.run(args, config.load()) == 0
     # main-org names no account, so it isn't logged in, but its URL still opens the browser.
     assert calls == [

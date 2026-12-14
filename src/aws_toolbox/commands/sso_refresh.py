@@ -5,6 +5,7 @@ The main org (or main profile) logs in first and opens the browser. Other
 start URLs are logged in with --no-browser so the user can open the printed
 URL in an alternate browser profile/container. Targets matching an [sso]
 manual_login pattern (e.g. "*-ADM") never open the browser and go last.
+Profiles matching an [sso] skip pattern (or --skip) are left out entirely.
 
 boto3 has no public SSO device-login helper, so this drives `aws sso login`,
 which also maintains the token cache the CLI and boto3 read.
@@ -36,9 +37,12 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
                         help="Override [sso] manual_login: profiles or sso-sessions matching PATTERN "
                              "(case-sensitive, e.g. '*-ADM') print a URL instead of opening the browser, "
                              "and go last. Repeatable")
+    parser.add_argument("--skip", action="append", metavar="PATTERN",
+                        help="Leave out profiles or sso-sessions matching PATTERN (case-sensitive), "
+                             "in addition to [sso] skip. Repeatable")
 
 
-def is_manual(profile: awsconfig.SsoProfile, patterns: list[str]) -> bool:
+def matches(profile: awsconfig.SsoProfile, patterns: list[str]) -> bool:
     """True if the profile's name or its sso-session's name matches a pattern."""
     names = [n for n in (profile.name, profile.session) if n]
     return any(fnmatch.fnmatchcase(n, pat) for n in names for pat in patterns)
@@ -66,12 +70,12 @@ def plan_logins(
             by_key[main.cache_key] = main
             main_url = main.start_url
     for p in profiles:
-        if p.cache_key not in by_key or (is_manual(by_key[p.cache_key], manual) and not is_manual(p, manual)):
+        if p.cache_key not in by_key or (matches(by_key[p.cache_key], manual) and not matches(p, manual)):
             by_key[p.cache_key] = p
     targets = list(by_key.values())
     for t in targets:
-        shared = [p.name for p in profiles if p.cache_key == t.cache_key and is_manual(p, manual)]
-        if shared and not is_manual(t, manual):
+        shared = [p.name for p in profiles if p.cache_key == t.cache_key and matches(p, manual)]
+        if shared and not matches(t, manual):
             log.warning("%s match manual_login but share %s's token with %s, so they log in with it; "
                         "give them their own [sso-session] to log in separately",
                         ", ".join(shared), t.cache_key, t.name)
@@ -79,7 +83,7 @@ def plan_logins(
         main_url = main_url.rstrip("/")
     # Main URL's logins open the browser; keep them ahead of the rest, and
     # manual ones (URL printed, user acts on it) after everything else.
-    targets.sort(key=lambda p: (is_manual(p, manual), p.start_url != main_url))
+    targets.sort(key=lambda p: (matches(p, manual), p.start_url != main_url))
     return targets, main_url
 
 
@@ -88,6 +92,17 @@ def org_start_url(parser, org: dict) -> str | None:
         target = awsconfig.sso_session_target(parser, org["sso_session"])
         return target.start_url if target else None
     return org["sso_start_url"].rstrip("/") or None
+
+
+def name_patterns(section: dict, key: str) -> list[str] | None:
+    """[sso] key as a list of patterns (a bare string is one); None if invalid."""
+    value = section.get(key, [])
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        log.error("%s: [sso] %s must be a list of name patterns", config.config_path(), key)
+        return None
+    return value
 
 
 QUIET_LOGGERS = ("botocore.tokens", "botocore.credentials")
@@ -130,12 +145,14 @@ def run(args: argparse.Namespace, cfg: dict) -> int:
         log.error("%s: %s", config.config_path(), e)
         return 2
     profiles = [p for p in awsconfig.sso_profiles(parser) if p.account_id]
-    manual = args.manual_login or cfg["sso"]["manual_login"]
-    if isinstance(manual, str):
-        manual = [manual]
-    if not isinstance(manual, list) or not all(isinstance(m, str) for m in manual):
-        log.error("%s: [sso] manual_login must be a list of name patterns", config.config_path())
+    manual = name_patterns(cfg["sso"], "manual_login")
+    skip = name_patterns(cfg["sso"], "skip")
+    if manual is None or skip is None:
         return 2
+    manual = args.manual_login or manual
+    skip = skip + (args.skip or [])
+    skipped = [p for p in profiles if matches(p, skip)]
+    profiles = [p for p in profiles if not matches(p, skip)]
     main_org = args.main_org or cfg["sso"]["main_org"]
     if args.main_profile or not main_org:
         main_profile = args.main_profile or cfg["sso"]["main_profile"]
@@ -156,9 +173,19 @@ def run(args: argparse.Namespace, cfg: dict) -> int:
         if main_url is None:
             log.warning("Can't resolve [orgs.%s] start URL; no login will open the browser", main_org)
         targets, main_url = plan_logins(profiles, main_url=main_url, manual=manual)
-    if not targets:
+    if not targets and skipped:
+        log.warning("Every SSO profile with sso_account_id matches skip; nothing to log in")
+        if not args.list:
+            return 0
+    elif not targets:
         log.error("No SSO profiles with sso_account_id found in %s", config.aws_config_path())
         return 1
+    if skipped and not args.list:
+        log.info("Skipping %s (skip)", ", ".join(p.name for p in skipped))
+    if skipped and targets and main_url and not any(
+            t.start_url == main_url and not matches(t, manual) for t in targets):
+        log.warning("Every profile on the main start URL %s is skipped or manual_login; "
+                    "no login will open the browser", main_url)
 
     aws = shutil.which("aws")
     if aws is None and not args.list:
@@ -170,7 +197,7 @@ def run(args: argparse.Namespace, cfg: dict) -> int:
     for target in targets:
         expiry = awsconfig.token_expiry(target, cache_dir)
         valid = expiry is not None and expiry - now > min_remaining
-        manual_target = is_manual(target, manual)
+        manual_target = matches(target, manual)
         is_main = target.start_url == main_url and not manual_target
         if args.list:
             if expiry is None:
@@ -206,4 +233,7 @@ def run(args: argparse.Namespace, cfg: dict) -> int:
         if result.returncode != 0:
             log.error("Login failed for %s (exit %d)", target.name, result.returncode)
             failures += 1
+    if args.list:
+        for p in skipped:
+            print(f"S {p.name:30} {p.start_url}  [skipped]")
     return 1 if failures else 0

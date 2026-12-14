@@ -19,6 +19,10 @@ min_remaining_minutes = 30
 # the URL is printed and the login waits for you. These go last.
 # e.g. ["*-ADM"] for admin profiles signed in with another identity.
 manual_login = []
+# Profile (or sso-session) name patterns aws-sso-refresh leaves out entirely.
+# Match the sso-session name to skip every profile on that token, e.g.
+# ["legacy-*", "old-org"]. --skip PATTERN adds more for one run.
+skip = []
 
 [assume_role]
 session_name = ""          # empty = local username

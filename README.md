@@ -659,6 +659,15 @@ pattern only takes effect when every profile sharing that token matches it
 `--manual-login PATTERN` (repeatable) overrides the setting for one run, and
 `--list` marks these targets `M`.
 
+`sso.skip` lists patterns, matched the same way, for profiles to leave out
+entirely. Match an sso-session name to skip every profile on that token, such
+as `["globex"]`. Skipping one profile doesn't skip its token when another
+profile still uses it. A profile with a direct `sso_start_url` (no
+sso-session) can only be skipped by its name. If every profile on the main
+start URL is skipped, no login opens the browser (a warning says so).
+`--skip PATTERN` (repeatable) adds patterns for one run, and `--list` shows
+skipped profiles marked `S`.
+
 A login is skipped when its cached token has at least `sso.min_remaining_minutes`
 left. It's also skipped when the profile can still call STS, which covers
 tokens that botocore renewed with a refresh token. `--force` logs in anyway.
@@ -755,7 +764,7 @@ Command options:
 
 | Command | Options |
 |---|---|
-| `aws-sso-refresh` | `--force` (log in even if the token is valid), `--main-org ORG`, `--main-profile PROFILE`, `--manual-login PATTERN`, `--list` (show targets and token status) |
+| `aws-sso-refresh` | `--force` (log in even if the token is valid), `--main-org ORG`, `--main-profile PROFILE`, `--manual-login PATTERN`, `--skip PATTERN`, `--list` (show targets and token status) |
 | `aws-assume-role` | `--profile` (source credentials), `--session-name`, `--duration SECONDS`, `--format sh\|fish\|json` |
 | `aws-sts-decode` | `--profile` (decode with this profile), `--raw` (don't reformat the JSON) |
 | `aws-sync-profiles` | `--execute`/`--apply`, `--org ORG` (repeatable), `--profile` (override `management_profile`; one org), `--force` (rebuild without table or tag short names when either is unreadable, or write an empty block). Table overrides, one org at a time: `--ddb-table-arn`, `--ddb-profile`, `--ddb-role-name`, `--attr-account-id`, `--attr-short-name`, `--attr-ou`, `--attr-environment`, `--roles A,B`, `--include-inactive` |
