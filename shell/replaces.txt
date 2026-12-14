@@ -11,6 +11,9 @@ aws-profile
 aws-whoami
 _aws_print_identity
 _aws_profile_complete
+_aws_base_names
+_aws_toolbox_orgs
+_aws_sso_refresh_complete
 
 # Provided by console scripts
 aws-sso-refresh

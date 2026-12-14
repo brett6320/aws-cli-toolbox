@@ -136,7 +136,69 @@ _aws_profile_complete() {
   p=(${(f)"$(aws configure list-profiles 2>/dev/null)"})
   compadd -a p
 }
+# Hand-written names in ~/.aws/config, skipping aws-sync-profiles' managed
+# blocks. $1: "logins" = SSO profiles with sso_account_id plus [sso-session]
+# names (what aws-sso-refresh patterns match); "profiles" = every profile.
+_aws_base_names() {
+  local cfg=${AWS_CONFIG_FILE:-$HOME/.aws/config}
+  cfg=${cfg/#\~/$HOME}
+  [[ -r $cfg ]] || return 0
+  awk -v mode="$1" '
+    function flush() {
+      if (kind == "profile" && (mode == "profiles" || (account && sso))) print name
+      kind = ""; account = 0; sso = 0
+    }
+    /^# BEGIN aws-toolbox managed profiles/ { flush(); managed = 1; next }
+    /^# END aws-toolbox managed profiles/   { managed = 0; next }
+    managed { next }
+    /^[ \t]*\[/ {
+      flush(); name = ""
+      if ($0 ~ /^[ \t]*\[profile[ \t]/) { kind = "profile"; name = $0; sub(/^[ \t]*\[profile[ \t]+/, "", name) }
+      else if ($0 ~ /^[ \t]*\[default\]/) { kind = "profile"; name = "default" }
+      else if ($0 ~ /^[ \t]*\[sso-session[ \t]/) { name = $0; sub(/^[ \t]*\[sso-session[ \t]+/, "", name)
+        sub(/[ \t]*\].*$/, "", name); if (mode == "logins") print name; next }
+      sub(/[ \t]*\].*$/, "", name)
+      next
+    }
+    /^sso_account_id[ \t]*=/ { account = 1 }
+    /^(sso_session|sso_start_url)[ \t]*=/ { sso = 1 }
+    END { flush() }
+  ' "$cfg" 2>/dev/null | sort -u
+}
+
+# [orgs.<name>] table names in toolbox.toml (not sub-tables like
+# [orgs.acme.short_names])
+_aws_toolbox_orgs() {
+  local toml=${AWS_TOOLBOX_CONFIG:-${AWS_TOOLBOX_AWS_DIR:-$HOME/.aws}/toolbox.toml}
+  toml=${toml/#\~/$HOME}
+  [[ -r $toml ]] || return 0
+  sed -nE 's/^[[:space:]]*\[orgs\.([A-Za-z0-9_-]+)\][[:space:]]*(#.*)?$/\1/p' "$toml" | sort -u
+}
+
+# tab-complete aws-sso-refresh: patterns offer hand-written SSO profiles and
+# sso-sessions, not generated ones. Matching is fuzzy: case-insensitive and
+# anywhere in the name ("glob" offers acme-globex-ro).
+_aws_sso_refresh_complete() {
+  local -a logins profiles orgs
+  logins=(${(f)"$(_aws_base_names logins)"})
+  profiles=(${(f)"$(_aws_base_names profiles)"})
+  orgs=(${(f)"$(_aws_toolbox_orgs)"})
+  local fuzzy='m:{a-zA-Z}={A-Za-z} l:|=* r:|=*'
+  _arguments -s \
+    '(- *)'{-h,--help}'[show help]' \
+    '--force[log in even if the cached token is still valid]' \
+    '--list[list login targets and token status, then exit]' \
+    '--main-org=[override sso.main_org]:org:{compadd -M "$fuzzy" -a orgs}' \
+    '--main-profile=[override sso.main_org/main_profile]:profile:{compadd -M "$fuzzy" -a profiles}' \
+    '*--manual-login=[print a URL instead of opening the browser]:pattern:{compadd -M "$fuzzy" -a logins}' \
+    '*--skip=[leave out matching profiles or sso-sessions]:pattern:{compadd -M "$fuzzy" -a logins}' \
+    '*--only=[log in only matching profiles or sso-sessions]:pattern:{compadd -M "$fuzzy" -a logins}' \
+    '(-q --quiet)'{-v,--verbose}'[debug logging]' \
+    '(-v --verbose)'{-q,--quiet}'[warnings and errors only]'
+}
+
 if (( $+functions[compdef] )); then
   compdef _aws_profile_complete aws-profile
   compdef _aws_profile_complete aws-ssm-connect
+  compdef _aws_sso_refresh_complete aws-sso-refresh
 fi
